@@ -1,0 +1,336 @@
+---
+- name: Set facts
+  hosts: "{{ cluster_name }}"
+  any_errors_fatal: true
+  gather_facts: false
+  tasks:
+    - name: Set constants
+      run_once: true
+      set_fact:
+        common_roles_path: "{{ playbook_dir }}/../roles"
+        control_node: "{{ lookup('pipe', 'hostname -s') }}"
+        control_user: "{{ lookup('env', 'USER') }}"
+        db_home: "/u01/app/oracle/product/19.0.0/db_1"
+        opatch_file: "p6880880_190000_Linux-x86-64.zip"
+        oracle_root: "/u01/app"
+        oracle_group: "oinstall"
+        oracle_user: "oracle"
+        stage_base: "/scripts/server"
+        scripts_global_path: "/scripts/global"
+        timeout: 3600
+
+    - name: Set paths
+      run_once: true
+      set_fact:
+        grid_home: "{{ oracle_root }}/19.0.0/grid"
+        oracle_base: "{{ oracle_root }}/oracle"
+        oracle_inventory: "{{ oracle_root }}/oraInventory"
+        stage_dir: "{{ stage_base }}/{{ cr_number }}"
+        local_state_file: "{{ local_dir }}/state/initial.json"
+
+    - name: Set local facts
+      set_fact:
+        local_running_instances_file: "{{ local_dir }}/state/running_db_instances_{{ inventory_hostname_short }}.json"
+
+    - name: Constants used
+      run_once: true
+      debug:
+        msg: |
+          common_roles_path: {{ common_roles_path }}
+          control_node: {{ control_node }}
+          db_home: {{ db_home }}
+          local_running_instances_file: "{{ local_running_instances_file }}"
+          local_state_file: {{ local_state_file }}
+          grid_home: {{ grid_home }}
+          opatch_file: {{ opatch_file }}
+          oracle_base: {{ oracle_base }}
+          oracle_group: {{ oracle_group }}
+          oracle_inventory: {{ oracle_inventory }}
+          oracle_user: {{ oracle_user }}
+          scripts_global_path: {{ scripts_global_path }}
+          stage_base: {{ stage_base }}
+          stage_dir: {{ stage_dir }}
+          timeout: {{ timeout }}
+
+    - name: Local constants used
+      debug:
+        msg: |
+          local_running_instances_file: "{{ local_running_instances_file }}"
+
+    - name: Provided arguments
+      run_once: true
+      debug:
+        msg: |
+          appdba_confirmation_needed: {{ appdba_confirmation_needed }}
+          cluster_name: {{ cluster_name }}
+          cr_number: {{ cr_number }}
+          dry_mode: {{ dry_mode }}
+          force: {{ force }}
+          force_reboots: {{ force_reboots }}
+          local_dir: {{ local_dir }}
+          node_fqdn: {{ node_fqdn }}
+          notification_email: {{ notification_email }}
+          prevent_reboots: {{ prevent_reboots }}
+          quiet_mode: {{ quiet_mode }}
+          ru_action: {{ ru_action }}
+          ru_repo: {{ ru_repo }}
+          ru_requested_version: {{ ru_requested_version }}
+          sg_id: {{ sg_id }}
+          skip_analyze: {{ skip_analyze }}
+          yum_requested_repodate: {{ yum_requested_repodate }}
+          version: {{ version }}
+
+    - name: Set control facts
+      set_fact:
+        do_ru: "{{ ru_requested_version | length > 0 }}"
+        do_os: "{{ yum_requested_repodate | length > 0 }}"
+
+    - name: Control facts
+      debug:
+        msg: |
+          do_ru: {{ do_ru }}
+          do_os: {{ do_os }}
+
+- name: Prechecks
+  hosts: "{{ cluster_name }}"
+  any_errors_fatal: true
+  tasks:
+    - name: Prechecks
+      include_role:
+        name: prechecks
+
+- name: Prepare RU
+  hosts: "{{ cluster_name }}"
+  any_errors_fatal: true
+  tasks:
+    - name: Get instances
+      include_role:
+        name: get_instances
+    - name: Prepare RU
+      include_role:
+        name: prepare_ru
+      when: do_ru
+      #Need to split the play here as prepare_ru role may call end_play causing unintentional skip of OS patching
+
+- name: Prepare OS
+  hosts: "{{ cluster_name }}"
+  any_errors_fatal: true
+  tasks:
+    - name: Prepare OS
+      include_role:
+        name: prepare_os
+      when: do_os
+    - name: Prepare common
+      include_role:
+        name: prepare_common
+      when: (patching_action_needed | default(false)) or (os_patch_needed | default(false)) or force_reboots
+
+- name: RU patching dry-run
+  hosts: "{{ node_fqdn + ','  | default(cluster_name, true) }}"
+  any_errors_fatal: true
+  tasks:
+  - name: Skip if the databases already patched
+    block:
+      - name: Report skipping databases
+        debug:
+          msg: "No {{ ru_action }} needed."
+  
+      - name: End the play
+        meta: end_play
+    when: not (patching_action_needed | default(false))
+  - include_role:
+      name: dryrun_ru
+    when: patching_action_needed | default(false)
+
+  - name: Get confirmation after dry-run
+    when: not dry_mode
+    block:
+    - name: Get confirmation after dry-run
+      vars:
+        prompt_custom_message: "Preparation and dry-run done. Validate application and type 'y' to proceed with the actual patch {{ ru_action }}"
+      include_role:
+        name: confirm #due to a bug in Ansible 2.9.27 this role has to be invoked directly from a play rather than from other role
+      when: appdba_confirmation_needed | bool
+    - include_tasks: #due to another bug in Ansible 2.9.27, need to import those task here to wrap up confirmation and underlying notification process
+        file: "{{ common_roles_path }}/notification/tasks/disable_reminder.yml"
+      when: appdba_confirmation_needed | bool
+
+- name: Wrap up dry-run
+  hosts: "{{ cluster_name }}"
+  any_errors_fatal: true
+  tasks:
+  - name: Clean up staging
+    when: dry_mode
+    become: true
+    file:
+      path: "{{ stage_dir }}"
+      state: absent
+  - name: Failed prechecks
+    failed_when: prechecks_failed | length > 0
+    ignore_errors: "{{ force }}"
+    vars:
+      #Precheck populate 'findings' attribute rather than 'msg' as for msg pretty formatting does not apply even when given as a variable name to var parameter in debug module
+      #However, 'msg' is populated in case of an error, so displaying 'findings' when 'msg' not exists
+      prechecks_failed: >
+        {{ hostvars[inventory_hostname] 
+           | dict2items 
+           | to_json 
+           | from_json 
+           | json_query("[?starts_with(key, '_precheck_')].value[?failed].{msg: msg || findings}")
+           | list 
+        }}
+    debug:
+      var: prechecks_failed
+
+- name: Patch nodes
+  hosts: "{{ (node_fqdn + ','  | default(cluster_name, true)) if not dry_mode else 'dry_run' }}" #skip the play in dry-run mode (inventory 'dry_run' group is empty)
+  any_errors_fatal: true
+  serial: 1
+  order: inventory
+  tasks:
+  - name: Skip if node already patched
+    block:
+      - name: Report skipping host
+        debug:
+          msg: "No {{ ru_action }} needed for the host."
+      - name: End the play for the host
+        meta: end_host
+    when:
+    - not (bin_patch_needed | default(false))
+    - not (os_patch_needed | default(false))
+    - not force_reboots
+
+  - name: Stop node
+    include_role:
+      name: stop_node
+  - name: Get confirmation after stopping node
+    vars:
+      prompt_custom_message: "Services have been stopped. Validate application and type 'y' to proceed with {{ ((['Oracle binaries patch ' + ru_action] if (bin_patch_needed | default(false)) else []) + (['OS patch'] if (os_patch_needed | default(false)) else []) + (['reboot'] if force_reboots or (os_patch_needed | default(false)) else [])) | join(' and ') }}"
+    include_role:
+      name: confirm #due to a bug in Ansible 2.9.27 this role has to be invoked directly from a play rather than from other role
+    when: appdba_confirmation_needed | bool
+  - include_tasks: #due to another bug in Ansible 2.9.27, need to import those task here to wrap up confirmation notification process
+      file: "{{ common_roles_path }}/notification/tasks/disable_reminder.yml"
+    when: appdba_confirmation_needed | bool
+
+  - name: Patch node Oracle binaries
+    when: bin_patch_needed | default(false)
+    block:
+    - name: Patch node Oracle binaries
+      include_role:
+        name: patch_node_oracle
+    - name: Get confirmation after patching node Oracle
+      vars:
+        prompt_custom_message: "Oracle binaries patch {{ ru_action }} have been completed. Validate application and type 'y' to proceed with {{ 'reboot' if (force_reboots and not (os_patch_needed | default(false))) else ('OS patching' if (os_patch_needed | default(false)) else 'starting services') }}"
+      include_role:
+        name: confirm #due to a bug in Ansible 2.9.27 this role has to be invoked directly from a play rather than from other role
+      when: appdba_confirmation_needed | bool
+    - include_tasks: #due to another bug in Ansible 2.9.27, need to import those task here to wrap up confirmation and underlying notification process
+        file: "{{ common_roles_path }}/notification/tasks/disable_reminder.yml"
+      when: appdba_confirmation_needed | bool
+
+  - name: Reboot
+    when:
+      - force_reboots
+      - not (os_patch_needed | default(false)) #reboot is a part of OS patching and once is enough
+      - not (do_os or do_ru) or (bin_patch_needed | default(false)) #reboot is the only option given or along with binaries patching (to prevent rebooting of already patched nodes after resuming)
+    block:
+    - name: Stop CRS
+      include_role:
+        name: stop_crs
+    - name: Reboot
+      vars:
+        wait_for_crs: true #reboot here means that there is no OS patching ahead
+      include_role:
+        name: reboot
+
+  - name: Patch node OS
+    when: os_patch_needed | default(false)
+    block:
+    - name: Patch node OS
+      include_role:
+        name: patch_node_os
+    - name: Get confirmation after patching node OS
+      vars:
+        prompt_custom_message: "OS have been patched. Validate application and type 'y' to proceed with starting services"
+      include_role:
+        name: confirm #due to a bug in Ansible 2.9.27 this role has to be invoked directly from a play rather than from other role
+      when: appdba_confirmation_needed | bool
+    - include_tasks: #due to another bug in Ansible 2.9.27, need to import those task here to wrap up confirmation and underlying notification process
+        file: "{{ common_roles_path }}/notification/tasks/disable_reminder.yml"
+      when: appdba_confirmation_needed | bool
+
+  - name: Start node
+    include_role:
+      name: start_node
+  - name: Get confirmation after starting node
+    vars:
+      prompt_custom_message: "Services on the node have been started. Validate application and type 'y' to proceed with {{ (('datapatch ' + ru_action) if ((data_patch_needed | default({'dummy':false})).values() | list | any) else 'validation') if groups[cluster_name][-1] == inventory_hostname or node_fqdn else 'stopping services on the next node' }}"
+    include_role:
+      name: confirm #due to a bug in Ansible 2.9.27 this role has to be invoked directly from a play rather than from other role
+    when: appdba_confirmation_needed | bool
+  - include_tasks: #due to another bug in Ansible 2.9.27, need to import those task here to wrap up confirmation and underlying notification process
+      file: "{{ common_roles_path }}/notification/tasks/disable_reminder.yml"
+    when: appdba_confirmation_needed | bool
+
+- name: Patch databases
+  hosts: "{{ (node_fqdn + ','  | default(groups[cluster_name][0], true)) if not dry_mode else 'dry_run' }}" #skip the play in dry-run mode (inventory 'dry_run' group is empty)
+  any_errors_fatal: true
+  order: inventory
+  tasks:
+  - name: Skip if the databases already patched
+    block:
+      - name: Report skipping databases
+        debug:
+          msg: "No {{ ru_action }} needed for any database."
+  
+      - name: End the play
+        meta: end_play
+    when: not ((data_patch_needed | default({'dummy':false})).values() | list | any) #due to Ansible 2.9 parser bug a space between 'dummy'and false results in a syntax error
+  - name: Skip if physical standby databases only
+    block:
+      - name: Report skipping databases
+        debug:
+          msg: "Skipping standby databases."
+  
+      - name: End the play
+        meta: end_play
+    when: not ((database_role_needed | default({'dummy':false})).values() | list | any) #due to Ansible 2.9 parser bug a space between 'dummy'and false results in a syntax error
+  - include_role:
+      name: get_instances
+    run_once: true
+  - include_role:
+      name: patch_db
+    run_once: true
+    loop: "{{ db_sid.keys() | list }}"
+
+- name: Wrap up
+  hosts: "{{ cluster_name if not dry_mode else 'dry_run' }}" #skip the play in dry-run mode (inventory 'dry_run' group is empty)
+  any_errors_fatal: true
+  tasks:
+  - name: Skip if the databases already patched
+    block:
+      - name: Report skipping databases
+        debug:
+          msg: "No {{ ru_action }} needed."
+  
+      - name: End the play
+        meta: end_play
+    when: not ((data_patch_needed | default({'dummy':false})).values() | list | any) #due to Ansible 2.9 parser bug a space between 'dummy'and false results in a syntax error
+  - name: Run final validation
+    include_role:
+      name: validate
+  - name: Clean up staging
+    become: true
+    file:
+      path: "{{ stage_dir }}"
+      state: absent
+  - name: Get confirmation after validation
+    vars:
+      prompt_custom_message: "All the automation steps have been completed. Validate application and type 'y' to conclude"
+    include_role:
+      name: confirm #due to a bug in Ansible 2.9.27 this role has to be invoked directly from a play rather than from other role
+    when: appdba_confirmation_needed | bool
+  - include_tasks: #due to another bug in Ansible 2.9.27, need to import those task here to wrap up confirmation and underlying notification process
+      file: "{{ common_roles_path }}/notification/tasks/disable_reminder.yml"
+    when: appdba_confirmation_needed | bool
